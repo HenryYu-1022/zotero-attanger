@@ -8,15 +8,104 @@ import { registerShortcut } from "../utils/shortcut";
 
 const filenameExtRE = /\.[^.]+$/;
 
+// Tracks linked file paths for items moved to trash, keyed by item ID.
+// Used to delete physical files when items are permanently deleted.
+const _pendingDeletePaths = new Map<number, string>();
+
 /**
  * 避免因为选中A操作移动，移动过程中点击了B分类
  */
 let selectedCollection: Zotero.Collection | undefined
 export default class Menu {
   constructor() {
-    registerNotify(["item"],
+    registerNotify(["item", "collection"],
       async (event: _ZoteroTypes.Notifier.Event, type: _ZoteroTypes.Notifier.Type, ids: string[] | number[], extraData: _ZoteroTypes.anyObj) => {
         ztoolkit.log(event, type, extraData);
+
+        if (type == "item" && event == "trash") {
+          const destDir = getPref("destDir") as string;
+          if (destDir) {
+            for (const id of ids as number[]) {
+              const item = Zotero.Items.get(id);
+              if (item && item.isLinkedFileAttachment()) {
+                const filePath = item.getFilePath();
+                if (filePath && filePath.startsWith(destDir)) {
+                  _pendingDeletePaths.set(id, filePath);
+                }
+              }
+            }
+          }
+        }
+
+        if (type == "item" && event == "modify") {
+          for (const id of ids as number[]) {
+            if (_pendingDeletePaths.has(id)) {
+              const item = Zotero.Items.get(id);
+              if (item && !item.deleted) {
+                _pendingDeletePaths.delete(id);
+              }
+            }
+          }
+        }
+
+        if (type == "item" && event == "delete") {
+          for (const id of ids as number[]) {
+            const filePath = _pendingDeletePaths.get(id);
+            _pendingDeletePaths.delete(id);
+            if (filePath) {
+              try {
+                if (await IOUtils.exists(filePath)) {
+                  await IOUtils.remove(filePath);
+                  const parent = PathUtils.parent(filePath);
+                  if (parent) {
+                    removeEmptyFolder(parent);
+                  }
+                }
+              } catch (e) {
+                ztoolkit.log(e);
+              }
+            }
+          }
+        }
+
+        if (type == "collection" && event == "delete") {
+          const destDir = getPref("destDir") as string;
+          if (!destDir) return;
+          window.setTimeout(async () => {
+            const libraryIDs = new Set<number>();
+            for (const id of ids as number[]) {
+              const data = extraData[id as number];
+              if (data?.libraryID) libraryIDs.add(data.libraryID);
+            }
+            for (const libraryID of libraryIDs) {
+              const allItems = await Zotero.Items.getAll(libraryID, false, false) as Zotero.Item[];
+              for (const item of allItems) {
+                if (!item.isLinkedFileAttachment()) continue;
+                const currentPath = item.getFilePath();
+                if (!currentPath || !currentPath.startsWith(destDir)) continue;
+                const topItem = item.topLevelItem;
+                const subfolder = getSubfolderPath(topItem);
+                const filename = PathUtils.filename(currentPath);
+                const expectedDir = subfolder
+                  ? PathUtils.joinRelative(destDir, subfolder)
+                  : destDir;
+                const expectedPath = PathUtils.joinRelative(expectedDir, filename);
+                if (currentPath === expectedPath) continue;
+                try {
+                  if (!(await IOUtils.exists(currentPath))) continue;
+                  await Zotero.File.createDirectoryIfMissingAsync(expectedDir);
+                  await IOUtils.move(currentPath, expectedPath);
+                  item.attachmentPath = expectedPath;
+                  await item.saveTx();
+                  removeEmptyFolder(PathUtils.parent(currentPath) as string);
+                } catch (e) {
+                  ztoolkit.log(e);
+                }
+              }
+            }
+          });
+        }
+
         if (type == "item" && event == "add") {
           window.setTimeout(async () => {
             const items = Zotero.Items.get(ids as number[]);
